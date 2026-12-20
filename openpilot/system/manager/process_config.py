@@ -7,6 +7,12 @@ from openpilot.common.params import Params
 from openpilot.common.hardware import PC, COMMA_HARDWARE
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
 
+try:
+  from openpilot.system.palisade.flags import enabled as palisade_flag
+except Exception:  # never let an add-on break manager startup
+  def palisade_flag(name: str) -> bool:
+    return False
+
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
@@ -122,5 +128,15 @@ procs = [
   PythonProcess("webrtcd", "openpilot.system.webrtc.webrtcd", or_(livestream, notcar)),
   PythonProcess("joystick", "openpilot.tools.joystick.joystick_control", and_(joystick, iscar)),
 ]
+
+# palisade add-ons (system/palisade). Each is registered ONLY if its flag file
+# /data/palisade/flags/<name> exists when manager starts, so with every flag off the
+# process list -- and therefore managerState -- is identical to stock. Toggle + reboot.
+if palisade_flag("telemetryd"):
+  procs.append(PythonProcess("telemetryd", "openpilot.system.palisade.telemetryd", always_run))
+if palisade_flag("can_logger"):
+  procs.append(PythonProcess("can_logger", "openpilot.system.palisade.can_logger", only_onroad))
+if palisade_flag("nas_upload"):
+  procs.append(PythonProcess("nas_uploader", "openpilot.system.palisade.nas_uploader", always_run))
 
 managed_processes = {p.name: p for p in procs}
