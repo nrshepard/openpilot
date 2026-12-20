@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""comma-nasrecv -- forced command (authorized_keys command=) for the comma's upload key.
+
+Write-only, resumable, never-clobber file receiver confined to
+  BASE/{rlogs,telemetry}/...
+(Synology's patched rsync 3.1.2 refuses `rsync --server` over ssh unless the DSM
+network rsync service is enabled, so we don't use rsync on this side.)
+
+Commands (in SSH_ORIGINAL_COMMAND):
+  stat <rel>                       -> "<final_size> <partial_size>"   (-1 = absent)
+  put  <rel> <size> <off> <sha256> -> stdin carries bytes [off, size); prints
+                                      OK | EXISTS | BADSUM | ERR <why>
+A file is written to <dir>/.<name>.part and atomically renamed only after its
+sha256 matches, so a final name on the NAS always means a complete file.
+"""
+import hashlib
+import os
+import re
+import sys
+import time
+
+BASE = "/volume1/Helsinki/groups/pennybacker/comma-telemetry"
+TOPS = ("rlogs", "telemetry")
+UID, GID = 10006, 10601          # match the existing comma-telemetry tree
+LOG = "/var/log/comma-nasrecv.log"
+MAX_SIZE = 4 << 30
+COMP = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+
+
+def log(msg):
+  try:
+    with open(LOG, "a") as f:
+      f.write("%s %s\n" % (time.strftime("%F %T"), msg))
+  except OSError:
+    pass
+
+
+def die(why, code=1):
+  log("ERR %s :: %r" % (why, os.environ.get("SSH_ORIGINAL_COMMAND", "")))
+  sys.stdout.write("ERR %s\n" % why)
+  sys.stdout.flush()
+  sys.exit(code)
+
+
+def resolve(rel):
+  parts = rel.split("/")
+  if len(parts) < 2 or len(parts) > 4 or parts[0] not in TOPS or not all(COMP.match(p) for p in parts):
+    die("bad path")
+  return os.path.join(BASE, *parts), parts
+
+
+def ensure_dirs(parts):
+  d = BASE
+  for p in parts[:-1]:
+    d = os.path.join(d, p)
+    if os.path.islink(d):
+      die("symlink in path")
+    if not os.path.isdir(d):
+      os.mkdir(d, 0o2775)
+      os.chown(d, UID, GID)
+      os.chmod(d, 0o2775)
+
+
+def part_path(final):
+  d, n = os.path.split(final)
+  return os.path.join(d, "." + n + ".part")
+
+
+def size_or(p):
+  try:
+    return os.lstat(p).st_size
+  except OSError:
+    return -1
+
+
+def cmd_stat(rel):
+  final, _ = resolve(rel)
+  print("%d %d" % (size_or(final), size_or(part_path(final))))
+
+
+def cmd_put(rel, size, off, digest):
+  final, parts = resolve(rel)
+  try:
+    size, off = int(size), int(off)
+  except ValueError:
+    die("bad size")
+  if not (0 <= off <= size <= MAX_SIZE) or not re.match(r"^[0-9a-f]{64}$", digest):
+    die("bad args")
+  if os.path.lexists(final):
+    print("EXISTS")
+    return
+  ensure_dirs(parts)
+  part = part_path(final)
+  if os.path.islink(part):
+    die("symlink part")
+  have = size_or(part)
+  if off != 0 and off != have:
+    die("offset %d != partial %d" % (off, have))
+  pfd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o664)
+  with os.fdopen(pfd, "r+b") as f:
+    f.truncate(off)
+    f.seek(off)
+    left = size - off
+    inp = sys.stdin.buffer
+    while left > 0:
+      buf = inp.read(min(left, 1 << 20))
+      if not buf:
+        break
+      f.write(buf)
+      left -= len(buf)
+    f.flush()
+    os.fsync(f.fileno())
+  if left > 0:
+    log("PARTIAL %s %d/%d" % (rel, size - left, size))
+    die("short read, partial kept")
+  h = hashlib.sha256()
+  with open(part, "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+      h.update(chunk)
+  if h.hexdigest() != digest:
+    os.unlink(part)
+    log("BADSUM %s" % rel)
+    print("BADSUM")
+    sys.exit(1)
+  os.chown(part, UID, GID)
+  os.chmod(part, 0o664)
+  os.rename(part, final)
+  log("OK %s %d" % (rel, size))
+  print("OK")
+
+
+def main():
+  argv = os.environ.get("SSH_ORIGINAL_COMMAND", "").split()
+  if len(argv) == 2 and argv[0] == "stat":
+    cmd_stat(argv[1])
+  elif len(argv) == 5 and argv[0] == "put":
+    cmd_put(*argv[1:])
+  else:
+    die("unknown command")
+
+
+if __name__ == "__main__":
+  main()
